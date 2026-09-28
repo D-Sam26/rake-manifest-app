@@ -750,7 +750,32 @@ function toISODate(ddmmyyyy) {
   if (!m) return ddmmyyyy;
   return `${m[3]}-${m[2]}-${m[1]}`;
 }
-
+function normRR(v){ return String(v ?? '').replace(/\s+/g,''); }
+function ddmmyyyyToSerial(s){
+  const m = (s||'').match(/^(\d{2})-(\d{2})-(\d{4})$/);
+  if(!m) return null;
+  return Math.round((Date.UTC(+m[3], +m[2]-1, +m[1]) - Date.UTC(1899,11,30))/86400000);
+}
+async function findDuplicate(combined){
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent("'Rake Log'!B6:Z")}?valueRenderOption=UNFORMATTED_VALUE`;
+  const r = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
+  if (!r.ok) throw new Error('duplicate check failed');
+  const rows = (await r.json()).values || [];
+  const wantRR = normRR(combined.rrNo);
+  const wantSiding = (combined.siding || '').trim().toUpperCase();
+  const wantWt = Math.round(combined.actualSum * 100);
+  const wantTare = Math.round(combined.tareSum * 100);
+  const wantDate = combined.dateMismatch ? null : ddmmyyyyToSerial(combined.rrDate);
+  for (const row of rows) {
+    if (normRR(row[2]) !== wantRR) continue;
+    if (String(row[4] ?? '').trim().toUpperCase() !== wantSiding) continue;
+    if (Math.round(Number(row[6]) * 100) !== wantWt) continue;
+    if (Math.round(Number(row[11]) * 100) !== wantTare) continue;
+    if (wantDate !== null && Math.round(Number(row[3])) !== wantDate) continue;
+    return { seq: row[0], by: row[24], arrival: row[5] };
+  }
+  return null;
+}
 els.saveToLogBtn?.addEventListener('click', async () => {
   const combined = combineExtractions(loadedFiles);
   if (!combined || !combined.wagonCount) {
@@ -758,6 +783,8 @@ els.saveToLogBtn?.addEventListener('click', async () => {
     return;
   }
 
+  if (els.saveToLogBtn.dataset.busy === '1') return;
+  els.saveToLogBtn.dataset.busy = '1';
   els.saveStatus.textContent = 'Saving…';
   els.saveToLogBtn.style.opacity = '0.6';
 
@@ -776,7 +803,21 @@ els.saveToLogBtn?.addEventListener('click', async () => {
     const now = new Date();
     const nowSheetStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
     const todayDateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-
+  
+    try {
+      const dup = await findDuplicate(combined);
+      if (dup) {
+        let when = '';
+        if (typeof dup.arrival === 'number') {
+          const d = sheetSerialToDate(dup.arrival);
+          when = `${String(d.getUTCDate()).padStart(2,'0')}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${d.getUTCFullYear()}`;
+        }
+        const ok = window.confirm(
+          `⚠ This rake looks already saved${dup.seq ? ' (Rake ' + dup.seq + ')' : ''}${when ? ', arrived ' + when : ''}${dup.by ? ', entered by ' + dup.by : ''}.\n\nOK = save it again anyway\nCancel = don't save`
+        );
+        if (!ok) { els.saveStatus.textContent = 'Not saved — this rake already exists in the log.'; return; }
+      }
+    } catch (e) { /* couldn't check — carry on with the save */ }
     // Live siding tag lookup — falls back to the built-in list if the Sheet can't be reached.
     const liveTags = await fetchLiveSidingTags();
     let senderTag = '';
@@ -844,6 +885,7 @@ els.saveToLogBtn?.addEventListener('click', async () => {
     els.saveStatus.textContent = 'Could not save — ' + err.message + '. Check your connection and try again.';
   } finally {
     els.saveToLogBtn.style.opacity = '1';
+    els.saveToLogBtn.dataset.busy = '0';
   }
 });
 
