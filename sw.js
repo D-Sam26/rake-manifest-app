@@ -3,16 +3,16 @@
 // network update (stale-while-revalidate) so the app still works with
 // zero signal at the weighbridge, but picks up updates when online.
 
-const CACHE_VERSION = 'rake-manifest-v2';
+const CACHE_VERSION = 'rake-manifest-v3';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
+  './reports.html',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
   './icon-512-maskable.png',
-  'https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap',
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
 ];
@@ -44,6 +44,12 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   // Only handle GET requests; let everything else (if any) pass through.
   if (event.request.method !== 'GET') return;
+
+  // Only cache this app's own files and the PDF library. Google Sheets / sign-in
+  // requests must always go to the network, otherwise the reports and the
+  // duplicate check would show stale data.
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin && url.hostname !== 'cdnjs.cloudflare.com') return;
 
   event.respondWith(
     caches.match(event.request).then((cached) => {
