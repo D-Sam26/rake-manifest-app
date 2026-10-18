@@ -63,6 +63,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.47 var(--sans);l
 .copybtn{margin-top:18px}.btn-primary{display:block}
 .copybtn:hover,.btn-primary:hover{background:var(--blue-h)}
 .copybtn.copied{background:var(--green)}
+#missingStatus .good{color:var(--green)}#missingStatus .bad{color:var(--red)}
 .btn-ghost{color:var(--blue);font-size:17px;cursor:pointer}
 .empty-note{color:var(--mute);font-size:15px;text-align:center;padding:20px 0}
 .assumption{margin-top:20px;font-size:13px;color:var(--mute);line-height:1.5}
@@ -72,7 +73,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.47 var(--sans);l
 </style>
 </head>
 <body>
-<nav class="nav"><b>Rake Manifest</b><a href="reports.html">Reports &rsaquo;</a></nav>
+<nav class="nav"><b>Rake Manifest</b></nav>
 <div class="wrap">
   <div class="hero"><h1>Rake manifest.</h1><p>Load the RR, enter the weighment, save to the shared log.</p></div>
 
@@ -109,6 +110,11 @@ body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.47 var(--sans);l
         <div class="field"><label for="emptyCount">Empty wagons count</label><input type="number" id="emptyCount" placeholder="e.g. 2"></div>
         <div class="field"><label for="imwbGross">IMWB gross weight (t)</label><input type="number" step="0.01" id="imwbGross" placeholder="e.g. 5103.40"></div>
         <div class="field"><label for="emptyWt">Empty wagons weight (t)</label><input type="number" step="0.01" id="emptyWt" placeholder="e.g. 43.20"></div>
+      </div>
+      <div class="field" style="margin-top:4px;">
+        <label for="missingBoxes">Missing box(es) &mdash; last 5 digits of each (optional)</label>
+        <input type="text" id="missingBoxes" inputmode="numeric" autocomplete="off" placeholder="e.g. 21030, 24414">
+        <div class="hint" id="missingStatus">Leave blank if no box is missing. Separate several boxes with a comma or space.</div>
       </div>
       <div class="hint">Leave "Empty wagons" blank or 0 if the rake had none — the manifest then uses IMWB Gross directly with no subtraction. Otherwise Final IMWB Wt. = IMWB Gross &minus; Empty Wagons Wt., calculated live.</div>
     </div>
@@ -175,6 +181,8 @@ const els = {
   emptyCount: document.getElementById('emptyCount'),
   imwbGross: document.getElementById('imwbGross'),
   emptyWt: document.getElementById('emptyWt'),
+  missingBoxes: document.getElementById('missingBoxes'),
+  missingStatus: document.getElementById('missingStatus'),
   manifest: document.getElementById('manifest'),
   manifestEmpty: document.getElementById('manifestEmpty'),
   manifestText: document.getElementById('manifestText'),
@@ -341,6 +349,7 @@ function extractRake(lines) {
 
   const startIdx = lines.findIndex(l => l.includes('Wagon Details of the RR'));
   let tareSum = 0, actualSum = 0, wagonCount = 0;
+  const wagons = [];
   const rowRe = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\-\d.]+)\s+([\-\d.]+)\s+([\-\d.]+)\s+([\d.]+)\s*$/;
   if (startIdx !== -1) {
     let expected = 1;
@@ -351,6 +360,7 @@ function extractRake(lines) {
         if (sr === expected) {
           tareSum += parseFloat(rm[6]);
           actualSum += parseFloat(rm[11]);
+          wagons.push({ sr, owng: rm[2], type: rm[3], wgonNo: rm[4], tare: parseFloat(rm[6]), actual: parseFloat(rm[11]) });
           wagonCount++;
           expected++;
         }
@@ -364,6 +374,7 @@ function extractRake(lines) {
   result.wagonCount = wagonCount;
   result.tareSum = Math.round(tareSum * 100) / 100;
   result.actualSum = Math.round(actualSum * 100) / 100;
+  result.wagons = wagons;
   result.warnings = warnings;
   return result;
 }
@@ -377,8 +388,10 @@ function combineExtractions(list, liveTags = null) {
   const rrDates = new Set();
   const sidings = new Set();
   const tags = new Set();
+  const wagons = [];
 
   list.forEach(({ name, result }) => {
+    (result.wagons || []).forEach((w) => wagons.push({ ...w, rrNo: result.rrNo, rrDate: result.rrDate, siding: result.siding, file: name }));
     wagonCount += result.wagonCount;
     tareSum += result.tareSum;
     actualSum += result.actualSum;
@@ -426,8 +439,111 @@ function combineExtractions(list, liveTags = null) {
   return {
     rrNo, rrDate, siding, companyTag, dateMismatch, sidingMismatch, multiSiding,
     wagonCount, tareSum: Math.round(tareSum * 100) / 100, actualSum: Math.round(actualSum * 100) / 100,
-    warnings, perFile: list,
+    warnings, perFile: list, wagons,
   };
+}
+
+// ---- Missing boxes -------------------------------------------------------------------
+// The user types the last 5 digits of each missing box. We find that wagon in the loaded RR(s),
+// take its tare and actual weight out of the totals, and drop the wagon count by one per box.
+// Anything that can't be matched cleanly (no match / several matches / too short) is NOT applied
+// and is reported, never guessed.
+const r2 = (n) => Math.round(n * 100) / 100;
+const trim2 = (n) => String(r2(n)); // 20.60 -> "20.6", 70.74 -> "70.74" (matches the existing log remarks)
+
+function applyMissing(c) {
+  c.rawWagonCount = c.wagonCount;
+  c.rawTareSum = c.tareSum;
+  c.rawActualSum = c.actualSum;
+  c.missing = [];
+  c.missingProblems = [];
+  const raw = els.missingBoxes ? (els.missingBoxes.value || '').trim() : '';
+  if (!raw) return c;
+
+  const tokens = [];
+  raw.split(/[^0-9]+/).forEach((t) => { if (t && !tokens.includes(t)) tokens.push(t); });
+
+  let tare = c.tareSum, act = c.actualSum, cnt = c.wagonCount;
+  const used = new Set();
+  for (const t of tokens) {
+    if (t.length < 5) { c.missingProblems.push(`"${t}" is too short — enter the last 5 digits`); continue; }
+    const hits = c.wagons.filter((w) => w.wgonNo.endsWith(t));
+    if (hits.length === 0) { c.missingProblems.push(`No wagon ending in ${t} in the loaded RR(s)`); continue; }
+    if (hits.length > 1) { c.missingProblems.push(`${t} matches ${hits.length} wagons — type more digits`); continue; }
+    const w = hits[0];
+    if (used.has(w)) { c.missingProblems.push(`${t} is the same wagon as an earlier entry`); continue; }
+    used.add(w);
+    c.missing.push({ ...w, label: `${w.owng}-${w.wgonNo.slice(-5)}` });
+    tare -= w.tare; act -= w.actual; cnt -= 1;
+  }
+  c.wagonCount = cnt;
+  c.tareSum = r2(tare);
+  c.actualSum = r2(act);
+  return c;
+}
+
+function getCombined() {
+  const c = combineExtractions(loadedFiles);
+  return c ? applyMissing(c) : null;
+}
+
+// Remark text for the log, e.g. "01 BOX MISSING ECO-21030 RR. 70.74 TR. 20.6"
+function buildMissingRemark(c) {
+  if (!c.missing || c.missing.length === 0) return '';
+  const n = String(c.missing.length).padStart(2, '0');
+  return `${n} BOX MISSING ` + c.missing.map((w) => `${w.label} RR. ${trim2(w.actual)} TR. ${trim2(w.tare)}`).join(', ');
+}
+
+// Plain-text block appended to the manifest.
+function buildMissingBlockLines(c) {
+  const out = [];
+  if (c.missing && c.missing.length) {
+    out.push('', '*****************************', `${String(c.missing.length).padStart(2, '0')} BOX MISSING`);
+    c.missing.forEach((w, i) => {
+      out.push('');
+      out.push(`${c.missing.length > 1 ? (i + 1) + '. ' : ''}<span class="em">${w.owng} ${w.wgonNo}</span>`);
+      out.push('');
+      out.push(`RR QTY - ${w.actual.toFixed(2)}`);
+      out.push(`RR TARE - ${w.tare.toFixed(2)}`);
+    });
+  }
+  if (c.missingProblems && c.missingProblems.length) {
+    out.push('', '⚠ MISSING BOX ENTRY NOT APPLIED — FIX BEFORE COPYING');
+  }
+  return out;
+}
+
+// Rows for the "Missing Box" tab (same columns as the team's existing missing-box list).
+function buildMissingRegisterRows(c, monthlySeq, senderTag, arrivalDateStr) {
+  return (c.missing || []).map((w) => [
+    '',                         // A Yearly Rake No (filled in later, by hand)
+    monthlySeq || '',           // B Monthly Rake No
+    w.label,                    // C Box Number
+    senderTag || '',            // D Sender
+    w.rrNo || '',               // E RR No (the RR this box belongs to)
+    toISODate(w.rrDate),        // F RR Date
+    w.siding || '',             // G Siding
+    arrivalDateStr,             // H Arrival Date
+    r2(w.actual),               // I RR WT
+    r2(w.tare),                 // J Tare WT
+  ]);
+}
+
+function renderMissingStatus(c) {
+  if (!els.missingStatus) return;
+  const typed = els.missingBoxes && els.missingBoxes.value.trim();
+  if (!typed) {
+    els.missingStatus.textContent = 'Leave blank if no box is missing. Separate several boxes with a comma or space.';
+    return;
+  }
+  if (!c) {
+    els.missingStatus.innerHTML = '<span class="bad">Load the RR PDF first — the box is looked up in it.</span>';
+    return;
+  }
+  const parts = [];
+  c.missing.forEach((w) => parts.push(`<span class="good">✓ ${w.label} — ${w.actual.toFixed(2)} t, tare ${w.tare.toFixed(2)}</span>`));
+  c.missingProblems.forEach((m) => parts.push(`<span class="bad">⚠ ${m}</span>`));
+  els.missingStatus.innerHTML = parts.join('<br>');
 }
 
 function renderPerFileList(list) {
@@ -473,10 +589,20 @@ function renderTicket(res) {
     ['Siding', sidingDisplay, !res.siding,
       res.sidingMismatch ? '⚠ different company tags — verify manually' : (res.companyTag ? 'company from siding list, mode from RR' : (res.siding ? '⚠ not in reference list, no tag' : null))],
     ['Coal mode', modeText(res), !res.perFile.some((f) => f.result.mode), modeWhy(res)],
-    ['Wagons in table', res.wagonCount || '— not found', !res.wagonCount, wagonMatch ? 'matches PDF header(s)' : '⚠ check against PDF header'],
-    ['RR Tare (sum)', res.wagonCount ? res.tareSum.toFixed(2) : '—', !res.wagonCount, null],
-    ['RR Qty / Accepted Wt.', res.wagonCount ? res.actualSum.toFixed(2) : '—', !res.wagonCount, actlMatch ? 'matches PDF header(s)' : '⚠ check against PDF header'],
+    ['Wagons in table', res.rawWagonCount || '— not found', !res.rawWagonCount, wagonMatch ? 'matches PDF header(s)' : '⚠ check against PDF header'],
+    ['RR Tare (sum)', res.rawWagonCount ? res.rawTareSum.toFixed(2) : '—', !res.rawWagonCount, null],
+    ['RR Qty / Accepted Wt.', res.rawWagonCount ? res.rawActualSum.toFixed(2) : '—', !res.rawWagonCount, actlMatch ? 'matches PDF header(s)' : '⚠ check against PDF header'],
   ];
+
+  if (res.missing && res.missing.length) {
+    rows.push(['Missing box(es)', res.missing.map((w) => w.label).join(', '), false, 'taken out of the totals below']);
+    rows.push(['Wagons after missing', res.wagonCount, false, null]);
+    rows.push(['RR Tare after missing', res.tareSum.toFixed(2), false, null]);
+    rows.push(['RR Qty after missing', res.actualSum.toFixed(2), false, null]);
+  }
+  if (res.missingProblems && res.missingProblems.length) {
+    rows.push(['Missing box entry', res.missingProblems.join('; '), true, '⚠ not applied — fix before saving']);
+  }
 
   els.ticket.innerHTML = warnBlock(res) + rows.map(([k, v, warn, sub]) => `
     <div class="rowline">
@@ -490,8 +616,9 @@ function renderTicket(res) {
 }
 
 function updateManifest() {
-  const combined = combineExtractions(loadedFiles);
-  if (!combined || !combined.wagonCount) {
+  const combined = getCombined();
+  renderMissingStatus(combined);
+  if (!combined || !combined.rawWagonCount) {
     els.manifest.style.display = 'none';
     els.manifestEmpty.style.display = 'block';
     return;
@@ -551,6 +678,7 @@ function updateManifest() {
     `IMWB NET WT - <span class="em">${!isNaN(imwbNet) ? imwbNet.toFixed(2) : '??'}</span>`,
     `DATE - <span class="em">${entryDate}</span>`
   );
+  buildMissingBlockLines(combined).forEach((l) => lines.push(l));
   els.manifestText.innerHTML = lines.join('\n');
 }
 
@@ -583,7 +711,7 @@ function removeFile(idx) {
     els.s2label.classList.remove('done');
   } else {
     renderPerFileList(loadedFiles);
-    renderTicket(combineExtractions(loadedFiles));
+    renderTicket(getCombined());
   }
   updateManifest();
 }
@@ -604,7 +732,7 @@ async function handleFiles(fileArray) {
   els.status.textContent = '';
   renderFileList();
   renderPerFileList(loadedFiles);
-  renderTicket(combineExtractions(loadedFiles));
+  renderTicket(getCombined());
   updateManifest();
 }
 
@@ -623,6 +751,10 @@ els.fileInput.addEventListener('change', (e) => {
 els.addMoreBtn.addEventListener('click', () => els.fileInput.click());
 
 [els.seqNo, els.emptyCount, els.imwbGross, els.emptyWt].forEach(inp => inp.addEventListener('input', updateManifest));
+els.missingBoxes.addEventListener('input', () => {
+  if (loadedFiles.length) renderTicket(getCombined());
+  updateManifest();
+});
 
 els.copyBtn.addEventListener('click', () => {
   navigator.clipboard.writeText(els.manifestText.innerText).then(() => {
@@ -724,9 +856,13 @@ async function findDuplicate(combined){
   return null;
 }
 els.saveToLogBtn?.addEventListener('click', async () => {
-  const combined = combineExtractions(loadedFiles);
-  if (!combined || !combined.wagonCount) {
+  const combined = getCombined();
+  if (!combined || !combined.rawWagonCount) {
     els.saveStatus.textContent = 'Load a PDF and fill in the weighment values first.';
+    return;
+  }
+  if (combined.missingProblems.length) {
+    els.saveStatus.textContent = 'Not saved — fix the missing-box entry first (or clear it): ' + combined.missingProblems.join('; ');
     return;
   }
 
@@ -770,7 +906,8 @@ els.saveToLogBtn?.addEventListener('click', async () => {
     const tagged = combineExtractions(loadedFiles, liveTags);
     const senderTag = tagged.companyTag || '';
     const monthlySeq = els.seqNo.value.trim(); // taken directly from the manifest's own sequence field
-    const remark = (emptyCount > 0) ? `${String(emptyCount).padStart(2, '0')} BOX EMPTY` : '';
+    const emptyRemark = (emptyCount > 0) ? `${String(emptyCount).padStart(2, '0')} BOX EMPTY` : '';
+    const remark = [emptyRemark, buildMissingRemark(combined)].filter(Boolean).join('; ');
     const entryId = 'r' + now.getTime().toString(36);
     const allWagonChecksOk = loadedFiles.every(({ result }) =>
       (result.wgonFrwh === null || result.wgonFrwh === result.wagonCount) &&
@@ -818,9 +955,27 @@ els.saveToLogBtn?.addEventListener('click', async () => {
       throw new Error(`Sheets API error (${resp.status}): ${errText.slice(0, 200)}`);
     }
 
-    els.saveStatus.textContent = senderTag
+    // Missing boxes also go into the "Missing Box" tab. The rake row is already saved by now,
+    // so a problem here (e.g. the tab doesn't exist yet) is reported but never undoes the save.
+    let boxNote = '';
+    if (combined.missing.length) {
+      try {
+        const regRows = buildMissingRegisterRows(combined, monthlySeq, senderTag, todayDateStr);
+        const regUrl = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent("'Missing Box'!A:J")}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+        const rr = await fetch(regUrl, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ values: regRows }),
+        });
+        if (!rr.ok) throw new Error('error ' + rr.status);
+        boxNote = ' Missing box(es) added to the Missing Box tab.';
+      } catch (e) {
+        boxNote = ' ⚠ Rake saved, but the box(es) could not be added to the "Missing Box" tab (' + e.message + ') — check that a tab with that exact name exists.';
+      }
+    }
+    els.saveStatus.textContent = (senderTag
       ? '✓ Saved to the shared log.' + (tagged.warnings.length ? ' ⚠ Saved with ' + tagged.warnings.length + ' warning(s), see the notes above.' : '')
-      : '✓ Saved, but the Sender tag is blank. Please fix it in the log.';
+      : '✓ Saved, but the Sender tag is blank. Please fix it in the log.') + boxNote;
   } catch (err) {
     els.saveStatus.textContent = 'Could not save — ' + err.message + '. Check your connection and try again.';
   } finally {

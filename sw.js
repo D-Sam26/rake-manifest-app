@@ -3,12 +3,11 @@
 // network update (stale-while-revalidate) so the app still works with
 // zero signal at the weighbridge, but picks up updates when online.
 
-const CACHE_VERSION = 'rake-manifest-v3';
+const CACHE_VERSION = 'rake-manifest-v4';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
-  './reports.html',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
